@@ -40,5 +40,4 @@ console.log("\nApp registered:", appId);
 console.log("PAYMENT_GATEWAY_APP_ID          =", appId);
 console.log("PAYMENT_GATEWAY_API_KEY         =", apiKey);
 console.log("PAYMENT_GATEWAY_CALLBACK_SECRET =", callbackSecret, "\n");
-
 await mongoose.disconnect();
