@@ -67,6 +67,7 @@ const findOrFail = async (appId, ownerRef, provider) => {
 */
 export const applyStatus = async (acct, status, { notify = false } = {}) => {
   if (!status || !STATUSES.includes(status) || status === acct.status) return false;
+  console.log(`Linked account ${acct._id} status ${acct.status} -> ${status}`,"@jesus");
   const previous = acct.status;
   acct.status = status;
   await acct.save();
