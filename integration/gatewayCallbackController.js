@@ -1,0 +1,85 @@
+//controllers/Razorpay-Controllers/gatewayCallbackController.js  (in the APP backend, WonPet)
+// ONE endpoint for everything the gateway sends this app. Replaces BOTH
+// consultationPaymentWebhook and bankAccountStatusWebhook once Razorpay points at the gateway.
+//
+// Mount with raw body, before express.json() and outside auth:
+//   app.post("/api/gateway/callback", express.raw({ type: "application/json" }), gatewayCallback);
+//
+// Envelope: { id, type, appId, occurredAt, data }. Reply 2xx = delivered; anything else is retried
+// (30s, 1m, 5m, 15m, 1h, 3h, 6h, 12h). Every handler MUST be idempotent: redelivery is normal.
+import crypto from "crypto";
+import KYC from "../../models/Kyc.js";
+import ConsultationPayment from "../../models/ConsultationPayment.js";
+import { settlePayment } from "./consultationPaymentController.js";
+
+const TOLERANCE_MS = 5 * 60 * 1000;
+
+const validSignature = (rawBody, timestamp, signature) => {
+  const secret = process.env.PAYMENT_GATEWAY_CALLBACK_SECRET;
+  if (!secret || !timestamp || !signature) return false;
+  if (Math.abs(Date.now() - Number(timestamp)) > TOLERANCE_MS) return false;
+
+  const expected = crypto
+    .createHmac("sha256", secret)
+    .update(`${timestamp}.${rawBody.toString("utf8")}`)
+    .digest("hex");
+  const a = Buffer.from(expected);
+  const b = Buffer.from(String(signature));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
+// ---------------------------------------------------------------------------
+// handlers, one per callback type
+// ---------------------------------------------------------------------------
+const handlers = {
+  // Razorpay Route linked account status (was bankAccountStatusWebhook)
+  "linked_account.status_changed": async ({ accountId, status }) => {
+    const kyc = await KYC.findOne({ "razorpay.linked_account_id": accountId });
+    if (!kyc) return; // never fail: the gateway would retry
+    if (kyc.accountStatus !== status) {
+      kyc.accountStatus = status;
+      await kyc.save();
+    }
+  },
+
+  // Money received (was consultationPaymentWebhook).
+  //  - created through the gateway:  data.orderRef = consultationPayment._id
+  //  - created by the old app code:  data.legacy = true, id in data.notes.consultation_payment_id
+  // Fulfil ONLY from payment.captured (payment_link.paid / order.paid never reach you as separate events).
+  "payment.captured": async (data) => {
+    const id = data.legacy ? data.notes?.consultation_payment_id : data.orderRef;
+    if (!id) return;
+    const consultationPayment = await ConsultationPayment.findById(id);
+    if (!consultationPayment) return console.error("Gateway callback: consultation payment not found", id);
+    await settlePayment(consultationPayment, { paymentId: data.providerPaymentId }); // idempotent
+  },
+
+  // Add as billing moves over. Data shapes: see README "Callbacks".
+  "payment.failed": async () => {},
+  "payment.authorized": async () => {},
+  "payment_link.expired": async () => {},
+  "payment_link.cancelled": async () => {},
+  "refund.created": async () => {},
+  "refund.processed": async () => {},
+  "refund.failed": async () => {},
+  "transfer.processed": async () => {},
+  "transfer.failed": async (data) => console.error("Payout transfer failed:", data.orderRef, data.ownerRef, data.error),
+  "subscription.status_changed": async () => {},
+  "subscription.charged": async () => {},
+};
+
+export const gatewayCallback = async (req, res) => {
+  try {
+    const ok = validSignature(req.body, req.headers["x-gateway-timestamp"], req.headers["x-gateway-signature"]);
+    if (!ok) return res.status(400).send("Invalid signature");
+
+    const event = JSON.parse(req.body.toString());
+    const handler = handlers[event.type];
+    if (handler) await handler(event.data, event);
+
+    res.status(200).send("ok"); // unknown types are acknowledged too, so new gateway events never block delivery
+  } catch (err) {
+    console.error("Gateway callback error:", err.message);
+    res.status(500).send("Internal Server Error"); // gateway retries with backoff
+  }
+};
