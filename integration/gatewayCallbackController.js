@@ -32,7 +32,7 @@ const TOLERANCE_MS = 5 * 60 * 1000;
 const validSignature = (rawBody, timestamp, signature) => {
   const secret = process.env.PAYMENT_GATEWAY_CALLBACK_SECRET;
   if (!secret || !timestamp || !signature) return false;
-  if (Math.abs(Date.now() - Number(timestamp)) > TOLERANCE_MS) return false;
+  if (!(Math.abs(Date.now() - Number(timestamp)) <= TOLERANCE_MS)) return false; // also rejects NaN
 
   const expected = crypto
     .createHmac("sha256", secret)
@@ -48,13 +48,21 @@ const validSignature = (rawBody, timestamp, signature) => {
 // ---------------------------------------------------------------------------
 const handlers = {
   // Razorpay Route linked account status
-  "linked_account.status_changed": async ({ accountId, status }) => {
-    const kyc = await KYC.findOne({ "razorpay.linked_account_id": accountId });
-    if (!kyc) return; // never fail: the gateway would retry
-    if (kyc.accountStatus !== status) {
-      kyc.accountStatus = status;
-      await kyc.save();
+  "linked_account.status_changed": async ({ ownerRef, accountId, status }) => {
+    let kyc = accountId ? await KYC.findOne({ "razorpay.linked_account_id": accountId }) : null;
+
+    // The account id may never have been saved here: fall back to the user id.
+    if (!kyc && ownerRef) kyc = await KYC.findOne({ user_id: ownerRef });
+    if (!kyc) return console.warn("Gateway callback: KYC not found", { ownerRef, accountId });
+
+    const savedId = kyc.razorpay?.linked_account_id;
+    if (savedId && accountId && savedId !== accountId) {
+      return console.warn("Gateway callback: account id mismatch", { ownerRef, accountId, savedId });
     }
+
+    if (!savedId && accountId) kyc.set("razorpay.linked_account_id", accountId);
+    if (status) kyc.accountStatus = status;
+    if (kyc.isModified()) await kyc.save();
   },
 
   // Money received.
@@ -89,6 +97,7 @@ export const gatewayCallback = async (req, res) => {
     if (!ok) return res.status(400).send("Invalid signature");
 
     const event = JSON.parse(req.body.toString());
+    console.log("[GW-CALLBACK] received", event.type, event.id);
     const handler = handlers[event.type];
     if (handler) await handler(event.data, event);
 
