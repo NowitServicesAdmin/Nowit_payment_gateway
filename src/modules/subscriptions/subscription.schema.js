@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { provider } from "../linked-accounts/linkedAccount.schema.js";
 
-const ref = z.coerce.string().trim().min(1).max(100);
+// Not z.coerce.string(): that turns a missing value into the text "undefined" and accepts it
+const ref = z
+  .union([z.string(), z.number()])
+  .transform(String)
+  .pipe(z.string().trim().min(1).max(100));
 
 export const createSubscriptionSchema = z.object({
   provider,
@@ -11,8 +15,8 @@ export const createSubscriptionSchema = z.object({
   totalCount: z.number().int().min(1).max(1200).default(120), // billing cycles; provider requires one
   quantity: z.number().int().min(1).default(1),
   customerNotify: z.boolean().default(true),
-  startAt: z.number().int().optional(), // unix seconds
-  expireBy: z.number().int().optional(),
+  startAt: z.number().int().positive().optional(), // unix seconds
+  expireBy: z.number().int().positive().optional(), // unix seconds
   notes: z.record(z.string().max(256)).optional(),
   metadata: z.record(z.any()).optional(),
 });

@@ -53,7 +53,7 @@ const PaymentSchema = new mongoose.Schema(
     currency: { type: String, default: "INR" },
     amountRefunded: { type: Number, default: 0 },
     status: { type: String, enum: PAYMENT_STATUSES, default: "created" },
-
+    breakdown: { payerAmount: Number, receiverAmount: Number, platformCharge: Number },
     providerOrderId: String,
     providerLinkId: String,
     providerPaymentId: String, // latest attempt; the captured one once paid

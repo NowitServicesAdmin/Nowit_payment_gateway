@@ -1,6 +1,7 @@
 import Payment, { PAYMENT_RANK, statusesBefore } from "../../models/Payment.js";
 import Refund from "../../models/Refund.js";
 import LinkedAccount from "../../models/LinkedAccount.js";
+import { recordSubscription } from "../../models/SubscriptionRecord.js";
 import { resolveProvider, getProvider } from "../../providers/index.js";
 import { enqueuePaymentEvent, enqueueCallback } from "../callbacks/callback.service.js";
 import { toPaymentDto } from "./payment.dto.js";
@@ -57,8 +58,20 @@ const resolveSplits = async (app, providerName, splits) => {
 // ---------------------------------------------------------------------------
 // create
 // ---------------------------------------------------------------------------
+// All in paise. payerAmount = receiverAmount + platformCharge
+const buildBreakdown = (input) => {
+  const receiverAmount = input.splits.reduce((n, s) => n + s.amount, 0);
+  return {
+    payerAmount: input.amount,
+    receiverAmount,
+    platformCharge: input.amount - receiverAmount,
+  };
+};
+
 const findOrCreate = async (app, input, key) => {
   const filter = { appId: app.appId, idempotencyKey: key };
+  // All in paise. With no splits, the platform keeps the whole amount.
+  const receiverAmount = input.splits.reduce((n, s) => n + s.amount, 0);
   const res = await Payment.findOneAndUpdate(
     filter,
     {
@@ -68,9 +81,13 @@ const findOrCreate = async (app, input, key) => {
         orderRef: input.orderRef,
         amount: input.amount,
         currency: input.currency,
+        payerAmount: input.amount,
+        receiverAmount,
+        platformCharge: input.platformCharge ?? input.amount - receiverAmount,
         description: input.description,
         customer: input.customer,
         metadata: input.metadata || {},
+        breakdown: buildBreakdown(input),
       },
     },
     { upsert: true, new: true, includeResultMetadata: true }
@@ -186,6 +203,12 @@ export const applyPaymentUpdate = async (payment, update) => {
         dedupeKey: `payment.failed:${update.providerPaymentId || doc._id}`,
       });
     }
+    // A failed record must not fail verification: the money is already captured
+    if (next === "captured") {
+      await recordSubscription(doc).catch((err) =>
+        console.error(`Subscription record failed for payment ${doc._id}:`, err.message)
+      );
+    }
   }
   return doc;
 };
@@ -193,16 +216,46 @@ export const applyPaymentUpdate = async (payment, update) => {
 // ---------------------------------------------------------------------------
 // transfers (Route splits)
 // ---------------------------------------------------------------------------
+/*
+  Order payments: the transfers were sent with the order, so Razorpay creates them.
+  This only reads them back and records their ids. It never creates a transfer.
+*/
+const syncOrderTransfers = async (doc) => {
+  if (!doc.providerPaymentId || !doc.splits.some((s) => !s.transferId)) return doc;
+
+  const existing = await getProvider(doc.provider).payments.listTransfers(doc.providerPaymentId);
+  const used = new Set(doc.splits.map((s) => s.transferId).filter(Boolean));
+
+  for (const s of doc.splits) {
+    if (s.transferId) continue;
+    const t = existing.find((x) => x.recipient === s.accountId && x.amount === s.amount && !used.has(x.id));
+    if (!t) continue;
+    used.add(t.id);
+    // Targeted update, so a webhook writing at the same time is not overwritten
+    await Payment.updateOne(
+      { _id: doc._id },
+      {
+        $set: {
+          "splits.$[f].transferId": t.id,
+          "splits.$[f].status": t.status === "processed" ? "processed" : "created",
+        },
+      },
+      { arrayFilters: [{ "f.accountId": s.accountId, "f.amount": s.amount, "f.transferId": null }] }
+    );
+  }
+  return Payment.findById(doc._id);
+};
+
 const needsPostCaptureTransfer = (p) =>
   p.kind === "payment_link" && p.status !== "created" && p.splits.some((s) => !s.transferId);
 
 /*
-  Payment-link payments (and any retry) move money to linked accounts after capture.
+  Payment-link payments (and their retries) move money to linked accounts after capture.
   Reconciles with what the provider already has first, so a retry never double-pays.
   Never throws: failures are stored on the split and reported with a transfer.failed
   callback; POST /v1/payments/:id/transfers/retry re-runs this.
 */
-export const transferSplits = async (payment) => {
+const moveSplits = async (payment) => {
   const doc = await Payment.findById(payment._id);
   if (!doc?.providerPaymentId || !doc.splits.some((s) => !s.transferId)) return doc;
 
@@ -212,7 +265,8 @@ export const transferSplits = async (payment) => {
   const claimed = new Set(splits.map((s) => s.transferId).filter(Boolean));
 
   try {
-    const existing = await impl.listTransfers(doc.providerPaymentId).catch(() => []);
+    // If this lookup fails we must not create anything, or a transfer could be paid twice
+    const existing = await impl.listTransfers(doc.providerPaymentId);
     const toCreate = [];
     for (const s of pending) {
       const hit = existing.find((t) => t.recipient === s.accountId && t.amount === s.amount && !claimed.has(t.id));
@@ -268,17 +322,41 @@ export const transferSplits = async (payment) => {
   return fresh;
 };
 
+// Verify, webhook and refresh can overlap: only one may create transfers at a time.
+export const transferSplits = async (payment) => {
+  let locked;
+  try {
+    locked = await lock(payment);
+  } catch (err) {
+    if (!(err instanceof HttpError)) throw err;
+    return Payment.findById(payment._id); // another request is transferring
+  }
+  try {
+    return await moveSplits(locked);
+  } finally {
+    await unlock(locked);
+  }
+};
+
 // Call after a payment reaches "captured" (verify, refresh, webhook).
 export const afterCaptured = async (payment) => {
   const doc = await Payment.findById(payment._id);
+  if (doc.kind === "order") {
+    // A failed lookup must not fail verification: the money is already captured
+    return syncOrderTransfers(doc).catch((err) => {
+      console.error(`Transfer sync failed for payment ${doc._id}:`, err.message);
+      return doc;
+    });
+  }
   return needsPostCaptureTransfer(doc) ? transferSplits(doc) : doc;
 };
 
 export const retryTransfers = async (app, id) => {
   const p = await findOwned(app, id);
   if (!["captured", "partially_refunded"].includes(p.status)) throw new HttpError(409, "Payment is not captured");
+  if (p.kind === "order") return syncOrderTransfers(p);
   // a failed split may be retried: clear its failed mark first
-  await Payment.updateOne({ _id: p._id }, { $set: { "splits.$[f].status": "pending" } }, { arrayFilters: [{ "f.status": "failed", "f.transferId": { $exists: false } }] });
+  await Payment.updateOne({ _id: p._id }, { $set: { "splits.$[f].status": "pending" } }, { arrayFilters: [{ "f.status": "failed", "f.transferId": null }] });
   return transferSplits(p);
 };
 
@@ -298,7 +376,7 @@ const syncFromProvider = async (payment) => {
     errorCode: live.errorCode,
     errorDescription: live.errorDescription,
   });
-  return doc.status === "captured" ? afterCaptured(doc) : doc;
+  return ["captured", "partially_refunded"].includes(doc.status) ? afterCaptured(doc) : doc;
 };
 
 export const getPayment = async (app, { id, orderRef, refresh }) => {
@@ -363,12 +441,17 @@ export const syncRefundState = async (paymentId) => {
 
 export const refundPayment = async (app, id, input) => {
   const payment = await findOwned(app, id);
+  const prior = await Refund.findOne({ appId: app.appId, idempotencyKey: input.idempotencyKey });
+  if (prior) {
+    if (String(prior.paymentId) !== String(payment._id)) {
+      throw new HttpError(409, "idempotencyKey already used for another payment");
+    }
+    return { payment, refund: prior };
+  }
+
   if (!["captured", "partially_refunded"].includes(payment.status)) {
     throw new HttpError(409, `Cannot refund a payment in status ${payment.status}`);
   }
-
-  const prior = await Refund.findOne({ appId: app.appId, idempotencyKey: input.idempotencyKey });
-  if (prior) return { payment, refund: prior };
 
   // refundable = amount - (pending + processed refunds)
   const [row] = await Refund.aggregate([

@@ -42,7 +42,7 @@ export const ingestWebhook = async (providerName, rawBody, headers) => {
       console.log(`[GW-WEBHOOK] duplicate, skipped eventId=${evt.eventId}`);
       return { duplicate: true };
     }
-    throw err;
+    throw err; 
   }
 
   try {

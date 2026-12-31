@@ -11,6 +11,22 @@ import subscriptionRoutes from "./modules/subscriptions/subscription.routes.js";
 const app = express();
 app.set("trust proxy", env.trustProxy);
 app.use(helmet());
+app.use((req, res, next) => {
+  const start = Date.now();
+  console.log("Prabhuva",'-->', req.method, req.originalUrl);
+
+  const json = res.json.bind(res);
+  res.json = (body) => {
+    if (res.statusCode >= 400) {
+      console.log('ERROR BODY:', JSON.stringify(body, null, 2));
+      console.log('SENT FIELDS:', Object.keys(req.body || {}));
+    }
+    return json(body);
+  };
+
+  res.on('finish', () => console.log('<--', res.statusCode, req.originalUrl, `${Date.now() - start}ms`));
+  next();
+});
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
 

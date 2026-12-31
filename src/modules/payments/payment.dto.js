@@ -8,6 +8,15 @@ export const toPaymentDto = (p) => ({
   amount: p.amount,
   currency: p.currency,
   amountRefunded: p.amountRefunded || 0,
+  breakdown: p.breakdown
+    ? {
+        payerAmount: p.breakdown.payerAmount,
+        receiverAmount: p.breakdown.receiverAmount,
+        platformCharge: p.breakdown.platformCharge,
+      }
+    : null,
+  description: p.description || null,
+  customer: p.customer || null,
   providerOrderId: p.providerOrderId || null,
   providerPaymentId: p.providerPaymentId || null,
   providerLinkId: p.providerLinkId || null,
