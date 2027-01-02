@@ -57,7 +57,6 @@ const applyLive = (doc, live) => {
 export const createSubscription = async (app, input) => {
   const provider = resolveProvider(app, input.provider, "subscriptions");
   const impl = provider.subscriptions;
-
   const filter = { appId: app.appId, subscriptionRef: input.subscriptionRef, };
   let found;
   try {

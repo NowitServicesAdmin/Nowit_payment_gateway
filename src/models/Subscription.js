@@ -19,7 +19,6 @@ const SubscriptionSchema = new mongoose.Schema(
     subscriptionRef: { type: String, required: true }, // the app's own subscription id
     ownerRef: String, // the app's own user id (payer)
     planId: { type: String, required: true }, // provider plan id (plan_xxx)
-
     providerSubscriptionId: String,
     status: { type: String, enum: SUBSCRIPTION_STATUSES, default: "created" },
     totalCount: Number,
@@ -29,7 +28,6 @@ const SubscriptionSchema = new mongoose.Schema(
     currentStart: Date,
     currentEnd: Date,
     chargeAt: Date,
-
     metadata: { type: mongoose.Schema.Types.Mixed, default: {} },
     lastError: { type: String, default: null },
     lockUntil: { type: Date, default: null },
