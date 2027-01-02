@@ -4,7 +4,6 @@ import { createSubscriptionSchema, cancelSchema, querySchema } from "./subscript
 import * as svc from "./subscription.service.js";
 
 const router = Router();
-
 router.post(
   "/",
   ah(async (req, res) => {
@@ -13,7 +12,6 @@ router.post(
     res.json({ ...svc.toSubscriptionDto(subscription), checkout });
   })
 );
-
 router.get(
   "/:id",
   ah(async (req, res) => {
@@ -21,7 +19,6 @@ router.get(
     res.json(svc.toSubscriptionDto(await svc.getSubscription(req.gatewayApp, { id: req.params.id, refresh: refresh === "true" })));
   })
 );
-
 router.post(
   "/:id/cancel",
   ah(async (req, res) => {
